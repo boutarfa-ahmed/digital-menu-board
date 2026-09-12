@@ -37,9 +37,12 @@ async function firstScreenWithLayout() {
   return null
 }
 
-// Live-update channel: the backend broadcasts { type:'layout:updated', screenId }
-// on every zone/layout/settings change; we refetch the layout immediately when
-// it concerns the screen currently displayed. The polling below is the fallback.
+// Live-update channel. Le backend diffuse 'layout:updated' à chaque écriture du
+// brouillon et 'layout:published' quand le brouillon part en production.
+// Cet écran ne rend que l'instantané publié, donc seul 'layout:published' peut
+// changer quelque chose ici : réagir aussi à 'layout:updated' ferait refaire la
+// requête à chaque frappe de l'admin, pour recevoir exactement le même JSON.
+// Le sondage 30 s plus bas reste le filet de sécurité.
 function useLayoutEvents(screenId, onUpdate) {
   useEffect(() => {
     if (screenId == null) return undefined
@@ -52,12 +55,7 @@ function useLayoutEvents(screenId, onUpdate) {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data)
-          // 'layout:updated' fires on every draft write, 'layout:published'
-          // when the draft goes live. The TV only ever renders published
-          // layouts, but it must react to both: a publish is the event that
-          // actually changes what customers see.
-          const relevant = msg.type === 'layout:updated' || msg.type === 'layout:published'
-          if (relevant && msg.screenId === screenId) onUpdate()
+          if (msg.type === 'layout:published' && msg.screenId === screenId) onUpdate()
         } catch {
           /* ignore */
         }

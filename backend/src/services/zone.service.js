@@ -25,6 +25,9 @@ const {
   validateZoneItems,
 } = require('../shared/menuSchema');
 
+// Seuls les produits 'available' ont leur place sur un écran allumé.
+const DISPLAYABLE_STATUS = 'available';
+
 class ZoneValidationError extends Error {
   constructor(message) {
     super(message);
@@ -291,6 +294,118 @@ async function replaceLayout(prisma, screenId, input) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Instantané publié
+// ---------------------------------------------------------------------------
+//
+// La TV ne lit plus les tables Zone/ZoneItem : elle lit ce JSON, figé au moment
+// du « Publier ». Avant, `ScreenLayout` était la seule copie qui existe — le
+// builder écrivait dedans, `setLayoutDraft()` repassait status à "draft" au
+// premier glissement de zone, et GET /screens/:id/layout répondait 404. Une TV
+// qui redémarrait pendant une séance d'édition n'affichait plus rien.
+//
+// Ce qui est figé : la structure (zones, positions, styles, badges, settings,
+// éléments décoratifs, themeId). Ce qui reste vivant : les produits, dont seul
+// l'itemId est stocké ici — nom, prix et disponibilité sont relus dans MenuItem
+// à chaque requête, parce qu'une rupture de stock doit quitter l'écran tout de
+// suite, sans republier chaque écran.
+
+// Champs d'une zone que la TV sait rendre. Liste explicite plutôt que `...zone` :
+// un instantané ne doit pas transporter layoutId/createdAt, et une colonne
+// ajoutée plus tard n'a pas à fuiter vers la TV sans qu'on l'ait décidé.
+function snapshotZone(zone) {
+  return {
+    id: zone.id,
+    name: zone.name,
+    zoneType: zone.zoneType,
+    gridConfig: parseJson(zone.gridConfig, {}),
+    layoutMode: zone.layoutMode,
+    cardTemplate: zone.cardTemplate,
+    backgroundStyle: parseJson(zone.backgroundStyle, null),
+    badgeConfig: parseJson(zone.badgeConfig, null),
+    x: zone.x,
+    y: zone.y,
+    w: zone.w,
+    h: zone.h,
+    order: zone.order,
+    // Pas l'id du ZoneItem : la TV ne s'en sert pas (elle indexe par itemId) et
+    // une clé primaire figée dans un JSON ne veut plus rien dire une fois la
+    // ligne supprimée.
+    items: (zone.items || []).map((zi) => ({
+      itemId: zi.itemId,
+      row: zi.row,
+      col: zi.col,
+      index: zi.index,
+      order: zi.order,
+      qty: zi.qty,
+      x: zi.x,
+      y: zi.y,
+      w: zi.w,
+      h: zi.h,
+    })),
+  };
+}
+
+// `layout` doit venir d'une requête qui inclut zones -> items (ordonnées).
+function buildPublishSnapshot(layout) {
+  return {
+    // Version du format : le jour où la forme change, la TV pourra distinguer
+    // un instantané ancien d'un nouveau au lieu de deviner.
+    v: 1,
+    name: layout.name,
+    themeId: layout.themeId ?? null,
+    settings: parseJson(layout.settings, {}),
+    zones: (layout.zones || []).map(snapshotZone),
+  };
+}
+
+// MenuItem stocke images/tags en JSON texte. menu.routes.js les décode déjà
+// avant de répondre ; la TV attend la même chose (cardFields() fait
+// `Array.isArray(item.images)`), donc sans ce décodage la première image d'un
+// produit qui n'a pas d'imageUrl de couverture ne s'affichait jamais.
+function parseItemJsonFields(item) {
+  return {
+    ...item,
+    images: parseJson(item.images, []),
+    tags: parseJson(item.tags, []),
+  };
+}
+
+// Rend l'instantané affichable : recolle les produits vivants dessus.
+// Un produit absent de la réponse — archivé, en rupture, ou carrément supprimé
+// du menu depuis la publication — disparaît de la zone. Le backend reste la
+// seule source de vérité : la TV ne peut pas afficher ce qu'elle n'a pas reçu.
+async function hydratePublishedSnapshot(prisma, snapshotJson) {
+  const snap = parseJson(snapshotJson, null);
+  if (!snap || !Array.isArray(snap.zones)) return null;
+
+  const itemIds = [
+    ...new Set(
+      snap.zones.flatMap((z) => (z.items || []).map((zi) => zi.itemId)).filter((n) => Number.isInteger(n))
+    ),
+  ];
+
+  // Une seule requête pour tout l'écran, au lieu du join sur 4 tables que
+  // faisait l'ancienne route.
+  const rows = itemIds.length
+    ? await prisma.menuItem.findMany({
+        where: { id: { in: itemIds }, status: DISPLAYABLE_STATUS },
+        include: { category: true },
+      })
+    : [];
+  const byId = new Map(rows.map((it) => [it.id, parseItemJsonFields(it)]));
+
+  return {
+    ...snap,
+    zones: snap.zones.map((zone) => ({
+      ...zone,
+      items: (zone.items || [])
+        .filter((zi) => byId.has(zi.itemId))
+        .map((zi) => ({ ...zi, item: byId.get(zi.itemId) })),
+    })),
+  };
+}
+
 function validatePublishableLayout(layout) {
   const errors = [];
   if (!layout) return ['Layout introuvable'];
@@ -381,4 +496,7 @@ module.exports = {
   replaceLayout,
   setLayoutDraft,
   validatePublishableLayout,
+  buildPublishSnapshot,
+  hydratePublishedSnapshot,
+  DISPLAYABLE_STATUS,
 };

@@ -6,7 +6,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "dev": "nodemon src/server.js",
-    "seed": "node prisma/seed.js"
+    "seed": "node prisma/seed.js",
+    "backfill:snapshots": "node scripts/backfill-published-snapshots.js"
   },
   "keywords": [],
   "author": "",

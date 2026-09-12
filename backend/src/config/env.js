@@ -1,3 +1,12 @@
+// Le .env est chargé ici, et pas seulement dans app.js : server.js requiert ce
+// module à sa toute première ligne, donc `require('dotenv').config()` en tête
+// d'app.js arrivait trop tard et `node src/server.js` mourait sur
+// « JWT_SECRET is required » alors que le fichier .env était là. Ça ne se
+// voyait pas en conteneur (Docker/Render injectent les variables eux-mêmes) ni
+// sous vitest, seulement en lançant le serveur à la main. dotenv n'écrase
+// jamais une variable déjà présente, donc l'appeler deux fois est sans effet.
+require('dotenv').config();
+
 // Boot-time environment contract.
 //
 // The secrets used to fall back to hardcoded strings ('galaxyfood_secret_key'),

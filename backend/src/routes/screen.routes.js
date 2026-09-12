@@ -15,28 +15,13 @@ const {
   validatePublishableLayout,
   validateBackgroundConfig,
   validateElementsConfig,
+  buildPublishSnapshot,
+  hydratePublishedSnapshot,
 } = require('../services/zone.service');
 const { resolveLayoutTheme, themeExists } = require('../services/theme.service');
 const { broadcast } = require('../services/broadcast');
 
 const ONLINE_THRESHOLD_MS = 60 * 1000; // considered online if pinged within 60s
-
-// Only 'available' products belong on a live board. Filtering here rather than
-// in the renderer keeps the backend the single source of truth — the TV cannot
-// display what it never received.
-const DISPLAYABLE_STATUS = 'available';
-
-function withDisplayableItems(layout) {
-  return {
-    ...layout,
-    zones: (layout.zones || []).map((zone) => ({
-      ...zone,
-      items: (zone.items || []).filter(
-        (zi) => zi.item && zi.item.status === DISPLAYABLE_STATUS
-      ),
-    })),
-  };
-}
 
 function parseLayout(screen) {
   return { ...screen, layout: normalizeLayout(screen.layout) };
@@ -131,18 +116,31 @@ router.put('/:id', auth, requireRole('admin'), async (req, res, next) => {
   }
 });
 
-// GET /api/screens/:id/layout — zone-based layout (nested zones + items)
+// GET /api/screens/:id/layout
 //
-// Default (what a TV calls): published layouts only. This route used to return
-// the row whatever its status, so every unsaved-but-persisted draft edit went
-// live in front of customers and the draft/publish workflow did nothing.
+// Deux lectures très différentes derrière la même URL :
 //
-// ?preview=1 returns the draft instead, for the builder. It requires an admin
-// token — a preview URL must not become a public backdoor to unpublished menus.
+//   (défaut, ce qu'appelle une TV) l'instantané publié. Figé au « Publier »,
+//   insensible à tout ce que l'admin bricole ensuite dans le brouillon. Les
+//   produits y sont recollés vivants, filtrés sur 'available' — un plat en
+//   rupture quitte l'écran sans republier.
 //
-// Items in status 'out_of_stock' / 'archived' are dropped from the TV response:
-// the board must never advertise something the kitchen has run out of. Preview
-// keeps them so the builder still shows what it is editing.
+//   ?preview=1 (le builder) le brouillon tel qu'il est en base, produits
+//   indisponibles compris, puisque c'est ce que l'admin est en train d'éditer.
+//   Exige un token admin : une URL de prévisualisation ne doit pas devenir une
+//   porte dérobée publique sur les menus non publiés.
+const draftInclude = {
+  zones: {
+    orderBy: [{ order: 'asc' }, { id: 'asc' }],
+    include: {
+      items: {
+        orderBy: [{ order: 'asc' }, { id: 'asc' }],
+        include: { item: true },
+      },
+    },
+  },
+};
+
 router.get('/:id/layout', async (req, res, next) => {
   if (req.query.preview === '1') {
     return auth(req, res, () => requireRole('admin')(req, res, () => next()));
@@ -150,29 +148,51 @@ router.get('/:id/layout', async (req, res, next) => {
   return next();
 }, async (req, res, next) => {
   const id = parseInt(req.params.id, 10);
-  const isPreview = req.query.preview === '1';
   try {
+    if (req.query.preview === '1') {
+      const draft = await prisma.screenLayout.findUnique({
+        where: { screenId: id },
+        include: draftInclude,
+      });
+      if (!draft) return res.status(404).json({ error: 'No layout found for this screen' });
+      const theme = await resolveLayoutTheme(prisma, draft);
+      return res.json({ ...parseZoneLayout(draft), theme });
+    }
+
     const layout = await prisma.screenLayout.findUnique({
       where: { screenId: id },
-      include: {
-        zones: {
-          orderBy: [{ order: 'asc' }, { id: 'asc' }],
-          include: {
-            items: {
-              orderBy: [{ order: 'asc' }, { id: 'asc' }],
-              include: { item: true },
-            },
-          },
-        },
+      select: {
+        id: true,
+        screenId: true,
+        status: true,
+        publishedSnapshot: true,
+        publishedAt: true,
       },
     });
     if (!layout) return res.status(404).json({ error: 'No layout found for this screen' });
-    if (!isPreview && layout.status !== 'published') {
+    if (!layout.publishedSnapshot) {
       return res.status(404).json({ error: 'No published layout for this screen' });
     }
-    const shaped = isPreview ? layout : withDisplayableItems(layout);
-    const theme = await resolveLayoutTheme(prisma, shaped);
-    res.json({ ...parseZoneLayout(shaped), theme });
+
+    const shaped = await hydratePublishedSnapshot(prisma, layout.publishedSnapshot);
+    if (!shaped) return res.status(404).json({ error: 'No published layout for this screen' });
+
+    // Le thème est résolu à la lecture, pas figé : seul *quel* thème est
+    // rattaché fait partie de l'instantané (themeId), ses couleurs restent
+    // celles de la table Theme. Changer une couleur de marque n'oblige donc
+    // pas à republier les huit écrans du restaurant.
+    const theme = await resolveLayoutTheme(prisma, { themeId: shaped.themeId });
+
+    res.json({
+      id: layout.id,
+      screenId: layout.screenId,
+      name: shaped.name,
+      status: layout.status,
+      settings: shaped.settings,
+      zones: shaped.zones,
+      publishedAt: layout.publishedAt,
+      theme,
+    });
   } catch (err) {
     next(err);
   }
@@ -221,14 +241,13 @@ router.post('/:id/layout', auth, requireRole('admin'), async (req, res, next) =>
 router.post('/:id/layout/publish', auth, requireRole('admin'), async (req, res, next) => {
   const id = parseInt(req.params.id, 10);
   try {
+    // Même tri que draftInclude : c'est cette requête qui fige l'instantané, donc
+    // c'est elle qui décide de l'ordre des produits dans chaque zone. Sans
+    // orderBy, Postgres rend les lignes dans l'ordre qui l'arrange et une
+    // zone « liste » changeait d'ordre à chaque publication.
     const layout = await prisma.screenLayout.findUnique({
       where: { screenId: id },
-      include: {
-        zones: {
-          orderBy: [{ order: 'asc' }, { id: 'asc' }],
-          include: { items: { include: { item: true } } },
-        },
-      },
+      include: draftInclude,
     });
     if (!layout) return res.status(404).json({ error: 'No layout found for this screen' });
 
@@ -237,13 +256,22 @@ router.post('/:id/layout/publish', auth, requireRole('admin'), async (req, res, 
       return res.status(400).json({ error: issues.join(' ') });
     }
 
+    // C'est ici, et nulle part ailleurs, que ce que voit la TV est réécrit.
     const published = await prisma.screenLayout.update({
       where: { id: layout.id },
-      data: { status: 'published' },
+      data: {
+        status: 'published',
+        publishedSnapshot: JSON.stringify(buildPublishSnapshot(layout)),
+        publishedAt: new Date(),
+      },
     });
     const theme = await resolveLayoutTheme(prisma, published);
     broadcast({ type: 'layout:published', screenId: id, timestamp: Date.now() });
-    res.json({ ...parseZoneLayout({ ...published, zones: layout.zones }), theme });
+    // Le builder vient d'envoyer ces zones, il n'a aucun besoin qu'on lui
+    // renvoie l'instantané qu'on en a tiré — c'est la plus grosse colonne de
+    // la table, et elle repartirait en double dans la réponse.
+    const { publishedSnapshot: _snapshot, ...meta } = published;
+    res.json({ ...parseZoneLayout({ ...meta, zones: layout.zones }), theme });
   } catch (err) {
     next(err);
   }

@@ -16,6 +16,14 @@ module.exports = defineConfig({
       NODE_ENV: 'test',
       DATABASE_URL: testDatabaseUrl(),
     },
+    // Tous les fichiers de test tapent dans la *même* base Postgres et
+    // vident des tables dans leur beforeEach. Vitest exécute les fichiers en
+    // parallèle par défaut, donc un fichier effaçait les utilisateurs pendant
+    // qu'un autre s'y connectait. Les faire passer l'un après l'autre coûte
+    // quelques secondes et rend la suite déterministe ; le jour où c'est trop
+    // lent, la vraie réponse est une base (ou un schéma) par worker, pas de
+    // remettre le parallélisme.
+    fileParallelism: false,
     testTimeout: 15000,
     hookTimeout: 15000,
   },
